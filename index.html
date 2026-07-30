@@ -1,0 +1,427 @@
+import React, { useState, useEffect, useCallback, useRef } from "react";
+
+const SYMBOLS = [
+  { id: "circle", label: "まる" },
+  { id: "cross", label: "じゅうじ" },
+  { id: "waves", label: "なみ" },
+  { id: "square", label: "しかく" },
+  { id: "star", label: "ほし" },
+];
+
+const STAR =
+  "50,16 58.2,38.7 82.3,39.5 63.3,54.3 70,77.5 50,64 30,77.5 36.7,54.3 17.7,39.5 41.8,38.7";
+
+function Glyph({ id, size = 64, stroke = 4 }) {
+  const common = {
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: stroke,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+  };
+  return (
+    <svg width={size} height={size} viewBox="0 0 100 100" aria-hidden="true">
+      {id === "circle" && <circle cx="50" cy="50" r="32" {...common} />}
+      {id === "cross" && (
+        <>
+          <line x1="50" y1="16" x2="50" y2="84" {...common} />
+          <line x1="16" y1="50" x2="84" y2="50" {...common} />
+        </>
+      )}
+      {id === "waves" &&
+        [26, 50, 74].map((x) => (
+          <path
+            key={x}
+            d={`M${x} 18 q 11 8 0 16 t 0 16 t 0 16 t 0 16`}
+            {...common}
+          />
+        ))}
+      {id === "square" && (
+        <rect x="20" y="20" width="60" height="60" rx="2" {...common} />
+      )}
+      {id === "star" && <polygon points={STAR} {...common} />}
+    </svg>
+  );
+}
+
+const draw = () => SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)].id;
+
+/* 音は全部その場で合成する（外部ファイルなし） */
+function useSfx(mutedRef) {
+  const ctxRef = useRef(null);
+  const api = useRef(null);
+
+  if (!api.current) {
+    const ctx = () => {
+      if (mutedRef.current) return null;
+      if (!ctxRef.current) {
+        const C = window.AudioContext || window.webkitAudioContext;
+        if (!C) return null;
+        try {
+          ctxRef.current = new C();
+        } catch (e) {
+          return null;
+        }
+      }
+      if (ctxRef.current.state === "suspended") ctxRef.current.resume();
+      return ctxRef.current;
+    };
+
+    const tone = (f0, f1, dur, type, peak, at = 0) => {
+      const c = ctx();
+      if (!c) return;
+      const t = c.currentTime + at;
+      const o = c.createOscillator();
+      const g = c.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f0, t);
+      if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(peak, t + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g).connect(c.destination);
+      o.start(t);
+      o.stop(t + dur + 0.03);
+    };
+
+    const noise = (dur, peak, freq, q, at = 0) => {
+      const c = ctx();
+      if (!c) return;
+      const t = c.currentTime + at;
+      const len = Math.max(1, Math.floor(c.sampleRate * dur));
+      const buf = c.createBuffer(1, len, c.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++)
+        d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = c.createBufferSource();
+      src.buffer = buf;
+      const bp = c.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.value = freq;
+      bp.Q.value = q;
+      const g = c.createGain();
+      g.gain.value = peak;
+      src.connect(bp).connect(g).connect(c.destination);
+      src.start(t);
+    };
+
+    api.current = {
+      press: () => noise(0.05, 0.3, 1700, 1.2), // 指で押した乾いた音
+      hit: () => {
+        tone(680, 680, 0.1, "triangle", 0.15, 0.18);
+        tone(1020, 1020, 0.24, "triangle", 0.12, 0.27);
+      },
+      miss: () => tone(250, 150, 0.36, "triangle", 0.11, 0.18),
+      dead: () => tone(150, 70, 0.7, "sine", 0.14, 0.2),
+      deal: () => noise(0.13, 0.2, 850, 0.7), // 札を引く音
+    };
+  }
+  return api.current;
+}
+
+export default function EspCardTest() {
+  const [target, setTarget] = useState(draw);
+  const [pick, setPick] = useState(null);
+  const [tape, setTape] = useState([]); // true = 的中
+  const [streak, setStreak] = useState(0);
+  const [best, setBest] = useState(0);
+  const [suddenDeath, setSuddenDeath] = useState(false);
+  const [over, setOver] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(false);
+  const liveRef = useRef(null);
+  const sfx = useSfx(mutedRef);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  const trials = tape.length;
+  const hits = tape.filter(Boolean).length;
+  const expected = trials / 5;
+  const rate = trials ? (hits / trials) * 100 : 0;
+  const z = trials
+    ? (hits - trials * 0.2) / Math.sqrt(trials * 0.2 * 0.8)
+    : 0;
+
+  const answer = useCallback(
+    (id) => {
+      if (pick || over) return;
+      const hit = id === target;
+      sfx.press();
+      if (hit) sfx.hit();
+      else if (suddenDeath) sfx.dead();
+      else sfx.miss();
+      setPick(id);
+      setTape((t) => [...t, hit]);
+      if (hit) {
+        setStreak((s) => {
+          const n = s + 1;
+          setBest((b) => (n > b ? n : b));
+          return n;
+        });
+      } else {
+        setStreak(0);
+        if (suddenDeath) setOver(true);
+      }
+    },
+    [pick, over, target, suddenDeath, sfx]
+  );
+
+  const next = useCallback(() => {
+    if (!pick || over) return;
+    sfx.deal();
+    setTarget(draw());
+    setPick(null);
+  }, [pick, over, sfx]);
+
+  const reset = () => {
+    setTape([]);
+    setStreak(0);
+    setBest(0);
+    setOver(false);
+    setPick(null);
+    setTarget(draw());
+  };
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key >= "1" && e.key <= "5") answer(SYMBOLS[+e.key - 1].id);
+      if (e.key === " " || e.key === "Enter") {
+        e.preventDefault();
+        next();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [answer, next]);
+
+  const hit = pick === target;
+
+  return (
+    <div className="esp-root">
+      <style>{`
+@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=IBM+Plex+Sans+JP:wght@400;500;600&display=swap');
+
+.esp-root{
+  --ink:#10151c; --slate:#1b2430; --line:#2e3a49;
+  --chalk:#e8e4da; --dim:#7e8b9b;
+  --phos:#6fd3c7; --miss:#9e5a55; --amber:#e0a860;
+  min-height:100%; background:var(--ink); color:var(--chalk);
+  font-family:'IBM Plex Sans JP',system-ui,sans-serif;
+  padding:20px 16px 40px; box-sizing:border-box;
+}
+.esp-root *{box-sizing:border-box}
+.esp-wrap{max-width:520px;margin:0 auto}
+
+.esp-head{display:flex;align-items:baseline;justify-content:space-between;
+  border-bottom:1px solid var(--line);padding-bottom:8px}
+.esp-kicker{font-family:'Space Mono',monospace;font-size:11px;letter-spacing:.22em;
+  text-transform:uppercase;color:var(--dim)}
+.esp-mode{background:none;border:1px solid var(--line);color:var(--dim);
+  font-family:'Space Mono',monospace;font-size:10px;letter-spacing:.12em;
+  padding:5px 9px;border-radius:2px;cursor:pointer}
+.esp-mode[data-on="true"]{color:var(--amber);border-color:var(--amber)}
+.esp-ctrls{display:flex;gap:6px;flex-shrink:0}
+
+.esp-hero{display:flex;align-items:flex-end;gap:14px;margin:22px 0 6px}
+.esp-streak{font-family:'Space Mono',monospace;font-weight:700;font-size:76px;
+  line-height:.82;letter-spacing:-.03em;color:var(--phos);
+  transition:transform .18s ease}
+.esp-streak[data-bump="true"]{transform:scale(1.06)}
+.esp-streaklab{font-size:12px;color:var(--dim);line-height:1.5;padding-bottom:6px}
+.esp-best{font-family:'Space Mono',monospace;color:var(--amber)}
+
+.esp-card{position:relative;height:196px;margin:18px 0 6px;perspective:900px}
+.esp-face{position:absolute;inset:0;display:grid;place-items:center;
+  border:1px solid var(--line);border-radius:6px;background:var(--slate);
+  backface-visibility:hidden;transition:transform .5s cubic-bezier(.3,.8,.3,1)}
+.esp-back{transform:rotateY(0deg);
+  background:
+   repeating-radial-gradient(circle at 50% 50%, transparent 0 7px, rgba(232,228,218,.07) 7px 8px),
+   var(--slate)}
+.esp-front{transform:rotateY(180deg);color:var(--chalk)}
+.esp-card[data-open="true"] .esp-back{transform:rotateY(-180deg)}
+.esp-card[data-open="true"] .esp-front{transform:rotateY(0deg)}
+.esp-card[data-open="true"][data-hit="true"] .esp-front{border-color:var(--phos);color:var(--phos)}
+.esp-card[data-open="true"][data-hit="false"] .esp-front{border-color:var(--miss);color:var(--miss)}
+.esp-seal{font-family:'Space Mono',monospace;font-size:11px;letter-spacing:.3em;
+  color:var(--dim);text-transform:uppercase}
+
+.esp-verdict{font-family:'Space Mono',monospace;font-size:12px;letter-spacing:.16em;
+  text-transform:uppercase;height:18px;color:var(--dim)}
+.esp-verdict[data-hit="true"]{color:var(--phos)}
+.esp-verdict[data-hit="false"]{color:var(--miss)}
+
+.esp-pads{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:14px 0 4px}
+.esp-pad{background:none;border:1px solid var(--line);border-radius:4px;
+  color:var(--chalk);padding:12px 0 8px;cursor:pointer;display:grid;
+  justify-items:center;gap:6px;transition:border-color .15s,color .15s,background .15s}
+.esp-pad:hover:not(:disabled){border-color:var(--chalk)}
+.esp-pad:disabled{cursor:default;opacity:.32}
+.esp-pad[data-chosen="true"]{opacity:1;border-color:var(--chalk);background:#222d3a}
+.esp-pad:focus-visible{outline:2px solid var(--phos);outline-offset:2px}
+.esp-key{font-family:'Space Mono',monospace;font-size:9px;color:var(--dim)}
+
+.esp-next{width:100%;margin-top:10px;padding:14px;border-radius:4px;
+  border:1px solid var(--phos);background:none;color:var(--phos);cursor:pointer;
+  font-family:'Space Mono',monospace;font-size:12px;letter-spacing:.2em;
+  text-transform:uppercase}
+.esp-next:disabled{border-color:var(--line);color:var(--line);cursor:default}
+.esp-next:focus-visible{outline:2px solid var(--phos);outline-offset:2px}
+
+.esp-sheet{margin-top:28px;border-top:1px solid var(--line);padding-top:14px}
+.esp-tape{display:flex;flex-wrap:wrap;gap:3px;margin:10px 0 14px;min-height:12px}
+.esp-cell{width:11px;height:11px;border-radius:1px;border:1px solid var(--line);
+  animation:stamp .16s ease-out}
+.esp-cell[data-hit="true"]{background:var(--phos);border-color:var(--phos)}
+@keyframes stamp{from{opacity:0;transform:translateY(-3px)}to{opacity:1}}
+
+.esp-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.esp-stat{border-left:1px solid var(--line);padding-left:9px}
+.esp-num{font-family:'Space Mono',monospace;font-size:19px}
+.esp-lab{font-size:10px;color:var(--dim);letter-spacing:.06em}
+.esp-note{margin-top:16px;font-size:11px;line-height:1.75;color:var(--dim)}
+.esp-reset{margin-top:14px;background:none;border:none;color:var(--dim);
+  font-size:11px;text-decoration:underline;cursor:pointer;padding:0}
+.esp-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+@media (prefers-reduced-motion: reduce){
+  .esp-face,.esp-streak{transition:none}
+  .esp-cell{animation:none}
+}
+      `}</style>
+
+      <div className="esp-wrap">
+        <div className="esp-head">
+          <div>
+            <div className="esp-kicker">ESP カード試行記録</div>
+          </div>
+          <div className="esp-ctrls">
+            <button
+              className="esp-mode"
+              data-on={suddenDeath}
+              onClick={() => setSuddenDeath((v) => !v)}
+            >
+              {suddenDeath ? "一発終了 ON" : "一発終了 OFF"}
+            </button>
+            <button
+              className="esp-mode"
+              data-on={!muted}
+              onClick={() => setMuted((v) => !v)}
+              aria-label={muted ? "音を出す" : "音を消す"}
+            >
+              {muted ? "音 OFF" : "音 ON"}
+            </button>
+          </div>
+        </div>
+
+        <div className="esp-hero">
+          <div className="esp-streak" data-bump={pick && hit}>
+            {String(streak).padStart(2, "0")}
+          </div>
+          <div className="esp-streaklab">
+            連続的中
+            <br />
+            最長 <span className="esp-best">{best}</span>
+          </div>
+        </div>
+
+        <div className="esp-card" data-open={!!pick} data-hit={hit}>
+          <div className="esp-face esp-back">
+            <span className="esp-seal">封 · 伏せ札</span>
+          </div>
+          <div className="esp-face esp-front">
+            <Glyph id={target} size={104} stroke={3} />
+          </div>
+        </div>
+
+        <div className="esp-verdict" data-hit={pick ? hit : undefined}>
+          {!pick
+            ? "5枚のうちどれか、当ててみて"
+            : hit
+            ? "的中"
+            : over
+            ? "外れ — ここで終了"
+            : "外れ — 連続はリセット"}
+        </div>
+
+        <div className="esp-pads">
+          {SYMBOLS.map((s, i) => (
+            <button
+              key={s.id}
+              className="esp-pad"
+              disabled={!!pick || over}
+              data-chosen={pick === s.id}
+              onClick={() => answer(s.id)}
+              aria-label={s.label}
+            >
+              <Glyph id={s.id} size={30} stroke={5} />
+              <span className="esp-key">{i + 1}</span>
+            </button>
+          ))}
+        </div>
+
+        {over ? (
+          <button className="esp-next" onClick={reset}>
+            もう一度
+          </button>
+        ) : (
+          <button className="esp-next" onClick={next} disabled={!pick}>
+            次の札へ（Space）
+          </button>
+        )}
+
+        <div className="esp-sheet">
+          <div className="esp-kicker">記録テープ</div>
+          <div className="esp-tape" ref={liveRef}>
+            {tape.map((h, i) => (
+              <span key={i} className="esp-cell" data-hit={h} />
+            ))}
+          </div>
+
+          <div className="esp-stats">
+            <div className="esp-stat">
+              <div className="esp-num">
+                {hits}/{trials}
+              </div>
+              <div className="esp-lab">的中 / 試行</div>
+            </div>
+            <div className="esp-stat">
+              <div className="esp-num">{rate.toFixed(0)}%</div>
+              <div className="esp-lab">的中率（偶然は20%）</div>
+            </div>
+            <div className="esp-stat">
+              <div className="esp-num">{expected.toFixed(1)}</div>
+              <div className="esp-lab">偶然なら何回当たるか</div>
+            </div>
+          </div>
+
+          <div className="esp-note">
+            {trials >= 25 ? (
+              <>
+                z = {z.toFixed(2)}。偶然のばらつきから何個ぶん離れているかの目安で、
+                ±2 を超えるあたりでようやく「偶然にしては珍しい」域。
+                試行が少ないうちは大きく振れるので、100回は回してから見るのが妥当。
+              </>
+            ) : (
+              <>
+                25回を超えると、偶然からのズレの目安（z値）も出る。
+                5択なので長い連続はそれ自体は起こる — 5連続は約3200分の1、
+                10連続は約1000万分の1。
+              </>
+            )}
+          </div>
+
+          <button className="esp-reset" onClick={reset}>
+            記録を消して最初から
+          </button>
+        </div>
+
+        <div className="esp-sr" role="status" aria-live="polite">
+          {pick ? (hit ? "的中" : "外れ") : ""}
+        </div>
+      </div>
+    </div>
+  );
+}
